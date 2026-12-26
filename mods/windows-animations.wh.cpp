@@ -3690,14 +3690,22 @@ static bool DeferPackagedLaunch(LaunchPreparation preparation);
 static bool TryClaimPackagedLaunchRetry(HWND hWnd);
 static bool IsPreparedPackagedLaunchRetry(HWND hWnd);
 static bool IsClassicShowDesktopOperation();
+// Only the ghost changes bands. An application may temporarily make its
+// window topmost to activate it, then clear that flag during the animation.
+// Preserve either change instead of replaying the snapshot at cleanup.
+static bool CanRestoreGhostZOrder(HWND hWnd, LONG_PTR originalExStyle) {
+    if (!hWnd || !IsWindow(hWnd)) return false;
+    const LONG_PTR currentExStyle = GetWindowLongPtrW(hWnd, GWL_EXSTYLE);
+    return ((currentExStyle ^ originalExStyle) & WS_EX_TOPMOST) == 0;
+}
 static void RestoreZOrderAfterGhost(HWND hWnd, LONG_PTR originalExStyle) {
-    if (!hWnd || !IsWindow(hWnd)) return;
+    if (!CanRestoreGhostZOrder(hWnd, originalExStyle)) return;
     SetWindowPos_Original(hWnd,
                           (originalExStyle & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0,
                           0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 static void RestoreZOrderAfterGhostAsync(HWND hWnd, LONG_PTR originalExStyle) {
-    if (!hWnd || !IsWindow(hWnd)) return;
+    if (!CanRestoreGhostZOrder(hWnd, originalExStyle)) return;
     SetWindowPos_Original(
         hWnd, (originalExStyle & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
         0, 0, 0, 0,
