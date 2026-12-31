@@ -43,7 +43,7 @@
 
 # 🏞️ Animation Gallery
 
-### `Close Effects - 10 Styles`
+### `Close Effects - 11 Styles`
 
 | Animation&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Preview |
 | --- | --- |
@@ -56,6 +56,7 @@
 | **Cyber Glitch** | ![Cyber Glitch](https://raw.githubusercontent.com/redrag2105/my-windhawk-mods/main/assets/windows-animations-preview/close/cyber-glitch.gif) |
 | **Retro TV Off** | ![Retro TV Off](https://raw.githubusercontent.com/redrag2105/my-windhawk-mods/main/assets/windows-animations-preview/close/retro-tv-off.gif) |
 | **Pixel Melt** | ![Pixel Melt](https://raw.githubusercontent.com/redrag2105/my-windhawk-mods/main/assets/windows-animations-preview/close/pixel-melt.gif) |
+| **Fire** | *Preview coming soon* |
 | **Glide** | ![Glide](https://raw.githubusercontent.com/redrag2105/my-windhawk-mods/main/assets/windows-animations-preview/close/glide.gif) |
 
 ---
@@ -168,6 +169,8 @@ Lower frame cost is better. Values in parentheses are speedups over version
 using overlapping Bézier-rail narrowing and sliding stages.
 
 - `Glide`, `Apparition`, `Broken Glass`, `Hexagon`, `T-Rex Attack`, and `Paint Brush` are inspired by [Burn My Windows](https://github.com/Schneegans/Burn-My-Windows) developed by Simon Schneegans.
+
+- `Fire` is a port of the fire effect of [Burn My Windows](https://github.com/Schneegans/Burn-My-Windows) developed by Simon Schneegans.
 
 - `Inkwell Drop`, `Plasma Flow`, `Morph`, and `Smoke` are adapted from [Niri shader collection by liixini](https://github.com/liixini/shaders)
 
@@ -298,6 +301,7 @@ using overlapping Bézier-rail narrowing and sliding stages.
     - glitch: Cyber Glitch — Digital teleport
     - tv_off: Retro TV Off — CRT power-down
     - pixel_melt: Pixel Melt — Dripping paint
+    - fire: Fire — Burning down in flames
     - glide: Glide — Subtle 3D fade
   - duration_ms: 630
     $name: Duration (ms)
@@ -680,6 +684,13 @@ namespace AnimConstants {
     constexpr float SwitchStartScale = 0.94f;
     constexpr float MinimizeSpread = 0.65f;
     constexpr float PerlinNoiseScale = 150.0f;
+    // The default settings of the fire effect of Burn My Windows
+    constexpr float FireEdgeFadePx = 70.0f;
+    constexpr float FireFadeWidth = 0.1f;
+    constexpr float FireHideTime = 0.4f;
+    constexpr float FireNoiseWidthPx = 400.0f;
+    constexpr float FireNoiseHeightPx = 600.0f;
+    constexpr float FireMovementSpeed = 0.5f;
     constexpr float PerlinLifeSpan = 0.15f;
     constexpr float ThanosBaseStartMax = 0.6f;
     constexpr float ThanosWaveNoiseMult = 0.15f;
@@ -785,7 +796,8 @@ enum class CloseEffect : int {
     BrokenGlass = 7,
     Trex = 8,
     PaintBrush = 9,
-    Count = 10,
+    Fire = 10,
+    Count = 11,
 };
 
 enum class MinRestoreEffect : int {
@@ -843,6 +855,7 @@ static constexpr EffectSettingEntry<CloseEffect> kCloseEffectSettings[] = {
     {L"glitch", CloseEffect::Glitch},
     {L"tv_off", CloseEffect::Crt},
     {L"pixel_melt", CloseEffect::Melt},
+    {L"fire", CloseEffect::Fire},
     {L"glide", CloseEffect::Glide},
 };
 
@@ -931,6 +944,7 @@ static constexpr bool NeedsBootstrapFrame(CloseEffect effect,
         case CloseEffect::BrokenGlass:
         case CloseEffect::Trex:
         case CloseEffect::PaintBrush:
+        case CloseEffect::Fire:
             return true;
 
         case CloseEffect::Shatter:
@@ -1918,6 +1932,9 @@ static constexpr int AdjustCloseDuration(CloseEffect effect,
             return Clamp((baseDurationMs * 100) / 63, 100, 3000);
         case CloseEffect::PaintBrush:
             return Clamp((baseDurationMs * 6) / 5, 100, 3000);
+        case CloseEffect::Fire:
+            // The flames need some time after the window burned down.
+            return Clamp((baseDurationMs * 8) / 5, 300, 5000);
         case CloseEffect::Shatter:
         case CloseEffect::Thanos:
         case CloseEffect::Perlin:
@@ -9680,6 +9697,7 @@ static_assert(RequiredGpuPipelines(CloseEffect::BrokenGlass) ==
               GpuPipelineNone);
 static_assert(RequiredGpuPipelines(CloseEffect::Trex) == GpuPipelineNone);
 static_assert(RequiredGpuPipelines(CloseEffect::PaintBrush) == GpuPipelineNone);
+static_assert(RequiredGpuPipelines(CloseEffect::Fire) == GpuPipelineNone);
 
 // Layered GPU presentation has a fixed synchronization/readback cost. The
 // matched benchmark only found a repeatable win once Thanos or Perlin reached
@@ -9712,6 +9730,7 @@ static_assert(!ShouldUseHybridGpuClose(CloseEffect::BrokenGlass, 1, 3840,
                                        2160));
 static_assert(!ShouldUseHybridGpuClose(CloseEffect::Trex, 1, 3840, 2160));
 static_assert(!ShouldUseHybridGpuClose(CloseEffect::PaintBrush, 1, 3840, 2160));
+static_assert(!ShouldUseHybridGpuClose(CloseEffect::Fire, 1, 3840, 2160));
 
 // Large Hexagon is pixel-bound even after the tile/scanline CPU optimization.
 // Use the existing atomic layered GPU presenter, never the unshipped native
@@ -11646,6 +11665,18 @@ private:
     // full ShatterBlock (coordinates plus unrelated physics values) for
     // every block—especially important for 1 px fullscreen fields.
     std::vector<float> perlinStartTimes;
+    // The noise of the fire only moves upwards, so it is calculated once in a
+    // lower resolution, and each frame uses a different part of it.
+    static constexpr int kFireColors = 1024;
+    int firePadding = 0;
+    int fireNoiseStepPx = 4;
+    int fireNoiseColumns = 0, fireNoiseRows = 0;
+    float fireScrollPx = 0.0f;
+    std::vector<float> fireNoise;
+    std::vector<float> fireNoiseRow;
+    std::vector<float> fireRow;
+    std::vector<float> fireEdgeMask;
+    std::vector<uint32_t> fireColors;
     std::vector<float> axisBounds;
     std::vector<GenieStripGeometry> genieStrips;
     std::vector<float> meltLag;
@@ -12315,6 +12346,152 @@ private:
             }
         }
     }
+    // BEGIN FIRE
+    // Port of the fire effect of Burn My Windows with its default settings:
+    // https://github.com/Schneegans/Burn-My-Windows/blob/main/resources/shaders/fire.frag
+    // Copyright Simon Schneegans <code@simonschneegans.de>, used under MIT with
+    // the author's permission:
+    // https://github.com/Schneegans/Burn-My-Windows/pull/610
+    // Simplex noise: Copyright 2013 Inigo Quilez, MIT,
+    // https://www.shadertoy.com/view/Msf3WH
+    // Hash function: Copyright 2014 David Hoskins, MIT,
+    // https://www.shadertoy.com/view/4djSRW
+    // The fade of the flames towards the left and right, or top and bottom edge
+    float FireEdgeMask(float position, float size) const {
+        if (firePadding <= 0)
+            return 1.0f;
+        const float fadePx = 2.0f * static_cast<float>(firePadding);
+        auto smooth = [](float v) {
+            v = Clamp(v, 0.0f, 1.0f);
+            return v * v * (3.0f - 2.0f * v);
+        };
+        return smooth(position / fadePx) * smooth((size - position) / fadePx);
+    }
+    // The window burns from top to bottom,
+    // the flames remain above the burning edge and then fade out.
+    void RenderFire(float progress, float& fade) {
+        fade = 1.0f;
+        const int fireW = W + 2 * firePadding;
+        const int fireH = H + 2 * firePadding;
+        if (fireColors.empty() || fireRow.size() != static_cast<size_t>(fireW))
+            return;
+
+        // Position of the area with the flames on the canvas, which is cut off
+        // at the edges of the monitor
+        const int fireLeft = origLeft - firePadding - boundLeft;
+        const int fireTop = origTop - firePadding - boundTop;
+        const int x0 = std::max(0, -fireLeft);
+        const int x1 = std::min(fireW, boundW - fireLeft);
+        const int y0 = std::max(0, -fireTop);
+        const int y1 = std::min(fireH, boundH - fireTop);
+        if (x0 >= x1)
+            return;
+        // The same for the window
+        const int windowX0 = std::max(x0, firePadding);
+        const int windowX1 = std::min(x1, firePadding + W);
+
+        const float eased = progress * (2.0f - progress);
+        const float burn =
+            Clamp(eased / AnimConstants::FireHideTime, 0.0f, 1.0f);
+        const float afterBurn = Clamp((eased - AnimConstants::FireHideTime) /
+                                          (1.0f - AnimConstants::FireHideTime),
+                                      0.0f, 1.0f);
+        const float afterBurnFade = sqrtf(1.0f - afterBurn * afterBurn);
+        const float scroll = progress * fireScrollPx;
+
+        for (int y = y0; y < y1; ++y) {
+            const float center = static_cast<float>(y) + 0.5f;
+            const float t = center / static_cast<float>(fireH) *
+                            (1.0f - AnimConstants::FireFadeWidth);
+            const float windowAlpha =
+                1.0f -
+                Clamp((burn - t) / AnimConstants::FireFadeWidth, 0.0f, 1.0f);
+            float flames =
+                burn > 0.0f ? Clamp(t * (1.0f - windowAlpha) / burn, 0.0f, 1.0f)
+                            : 0.0f;
+            flames *= (1.0f - t * afterBurn) * afterBurnFade *
+                      FireEdgeMask(center, static_cast<float>(fireH));
+
+            const int srcY = y - firePadding;
+            const bool hasWindow = srcY >= 0 && srcY < H &&
+                                   windowAlpha > 0.0f && windowX0 < windowX1;
+            const bool hasFlames = flames * kFireColors >= 1.0f;
+            if (!hasWindow && !hasFlames)
+                continue;
+
+            uint32_t* const dst =
+                reinterpret_cast<uint32_t*>(
+                    pBits + static_cast<size_t>(fireTop + y) * canvasStride) +
+                fireLeft;
+            const uint32_t* const src =
+                hasWindow
+                    ? reinterpret_cast<const uint32_t*>(
+                          srcBits + static_cast<size_t>(srcY) * srcStride) -
+                          firePadding
+                    : nullptr;
+            // 256 is opaque
+            const uint32_t opacity =
+                static_cast<uint32_t>(windowAlpha * 256.0f + 0.5f);
+
+            if (hasFlames) {
+                CalculateFireRow(center + scroll, flames * (kFireColors - 1));
+                for (int x = x0; x < x1; ++x) {
+                    dst[x] = fireColors[static_cast<size_t>(fireRow[x])];
+                }
+                if (!hasWindow)
+                    continue;
+                for (int x = windowX0; x < windowX1; ++x) {
+                    const uint32_t flame = dst[x];
+                    const uint32_t under = opacity * (255u - (flame >> 24));
+                    dst[x] = flame + ScalePixel(src[x], (under + 127u) / 255u);
+                }
+            } else if (opacity >= 256u) {
+                memcpy(dst + windowX0, src + windowX0,
+                       static_cast<size_t>(windowX1 - windowX0) *
+                           sizeof(uint32_t));
+            } else {
+                for (int x = windowX0; x < windowX1; ++x) {
+                    dst[x] = ScalePixel(src[x], opacity);
+                }
+            }
+        }
+    }
+    // Multiplies a pixel with premultiplied alpha by opacity / 256
+    static inline uint32_t ScalePixel(uint32_t pixel, uint32_t opacity) {
+        const uint32_t rb =
+            ((pixel & 0x00FF00FFu) * opacity >> 8) & 0x00FF00FFu;
+        const uint32_t ag =
+            ((pixel >> 8) & 0x00FF00FFu) * opacity & 0xFF00FF00u;
+        return rb | ag;
+    }
+    // Fills fireRow with the noise at this height, multiplied by scale
+    void CalculateFireRow(float noiseY, float scale) {
+        const float position = noiseY / fireNoiseStepPx;
+        const int row = Clamp(static_cast<int>(position), 0, fireNoiseRows - 2);
+        const float blend =
+            Clamp(position - static_cast<float>(row), 0.0f, 1.0f);
+        const float* const upper =
+            fireNoise.data() + static_cast<size_t>(row) * fireNoiseColumns;
+        const float* const lower = upper + fireNoiseColumns;
+        for (int i = 0; i < fireNoiseColumns; ++i) {
+            fireNoiseRow[i] =
+                Clamp(upper[i] + (lower[i] - upper[i]) * blend, 0.0f, 1.0f) *
+                scale;
+        }
+
+        const int width = static_cast<int>(fireRow.size());
+        for (int x = 0, i = 0; x < width; x += fireNoiseStepPx, ++i) {
+            const float left = fireNoiseRow[i];
+            const float slope = (fireNoiseRow[i + 1] - left) / fireNoiseStepPx;
+            const int count = std::min(fireNoiseStepPx, width - x);
+            for (int j = 0; j < count; ++j) {
+                fireRow[x + j] =
+                    (left + slope * (static_cast<float>(j) + 0.5f)) *
+                    fireEdgeMask[x + j];
+            }
+        }
+    }
+    // END FIRE
     void RenderPerlin(float progress, float& fade) {
         fade = 1.0f;
         const int columns =
@@ -14842,6 +15019,19 @@ public:
             } else if (closeEffect == CloseEffect::Glide) {
                 // Glide contracts inside the source rectangle.
                 padLeft = padTop = padRight = padBottom = 0;
+            } else if (closeEffect == CloseEffect::Fire) {
+                // The flames fade out across the edges of the window, except if
+                // it covers the whole screen.
+                const bool coversScreen =
+                    IsZoomed(data->hRealWnd) ||
+                    (origLeft <= monLeft && origTop <= monTop &&
+                     origLeft + W >= monRight && origTop + H >= monBottom);
+                firePadding =
+                    coversScreen
+                        ? 0
+                        : std::max(1, (int)(AnimConstants::FireEdgeFadePx *
+                                            0.5f * taskbarDpiScale));
+                padLeft = padTop = padRight = padBottom = firePadding;
             } else {
                 padLeft = padTop = padRight = padBottom = 50;
             }
@@ -15609,7 +15799,8 @@ public:
         if (telemetryInitialClosing) {
             static constexpr PCWSTR closeNames[] = {
                 L"shatter", L"thanos", L"perlin", L"glitch",
-                L"crt", L"melt", L"glide", L"broken_glass", L"trex", L"paint_brush"};
+                L"crt", L"melt", L"glide", L"broken_glass", L"trex", L"paint_brush",
+                L"fire"};
             static_assert(ARRAYSIZE(closeNames) == kCloseEffectCount);
             if (effectStyle >= 0 && effectStyle <
                                         static_cast<int>(ARRAYSIZE(closeNames))) {
@@ -15706,6 +15897,8 @@ public:
                 particlePath = L"procedural-claw-field";
             } else if (closeEffect == CloseEffect::PaintBrush) {
                 particlePath = L"procedural-brush-spans";
+            } else if (closeEffect == CloseEffect::Fire) {
+                particlePath = L"scrolling-noise-field";
             }
         }
         Wh_Log(
@@ -16931,6 +17124,156 @@ public:
         activeCloseParticleCount = sampleCount;
         return true;
     }
+    // BEGIN FIRE PREPARATION, see RenderFire for the origin and license
+    // floorf() is a slow function call without SSE4.1. The values are small
+    // here.
+    static float FireFloor(float v) {
+        const float truncated = static_cast<float>(static_cast<int>(v));
+        return truncated > v ? truncated - 1.0f : truncated;
+    }
+    static float FireFract(float v) { return v - FireFloor(v); }
+    static float FireNoiseCorner(float cellX, float cellY, float x, float y) {
+        float weight = 0.5f - x * x - y * y;
+        weight = weight < 0.0f ? 0.0f : weight;
+        weight *= weight;
+        // Hash without sine, hash22()
+        float a = FireFract(cellX * 0.1031f);
+        float b = FireFract(cellY * 0.1030f);
+        float c = FireFract(cellX * 0.0973f);
+        const float d = a * (b + 33.33f) + b * (c + 33.33f) + c * (a + 33.33f);
+        a += d;
+        b += d;
+        c += d;
+        const float gradientX = 2.0f * FireFract((a + b) * c) - 1.0f;
+        const float gradientY = 2.0f * FireFract((a + c) * b) - 1.0f;
+        return weight * weight * (x * gradientX + y * gradientY);
+    }
+    static float FireSimplexNoise(float x, float y) {
+        constexpr float K1 = 0.366025404f;  // (sqrt(3) - 1) / 2
+        constexpr float K2 = 0.211324865f;  // (3 - sqrt(3)) / 6
+        const float skew = (x + y) * K1;
+        const float cellX = FireFloor(x + skew);
+        const float cellY = FireFloor(y + skew);
+        const float unskew = (cellX + cellY) * K2;
+        const float ax = x - cellX + unskew;
+        const float ay = y - cellY + unskew;
+        const float stepX = ax >= ay ? 1.0f : 0.0f;
+        const float stepY = 1.0f - stepX;
+        const float sum =
+            FireNoiseCorner(cellX, cellY, ax, ay) +
+            FireNoiseCorner(cellX + stepX, cellY + stepY, ax - stepX + K2,
+                            ay - stepY + K2) +
+            FireNoiseCorner(cellX + 1.0f, cellY + 1.0f, ax - 1.0f + 2.0f * K2,
+                            ay - 1.0f + 2.0f * K2);
+        return 0.5f + 35.0f * sum;
+    }
+    // Adds an octave of noise to a row of the field. There are no branches in
+    // here, so that the compiler can use SIMD instructions.
+    static void AddFireNoiseOctave(float* values,
+                                   int count,
+                                   float x,
+                                   float y,
+                                   float stepX,
+                                   float stepY,
+                                   float amplitude) {
+        for (int i = 0; i < count; ++i) {
+            const float position = static_cast<float>(i);
+            values[i] += amplitude * FireSimplexNoise(x + stepX * position,
+                                                      y + stepY * position);
+        }
+    }
+    bool PrecalcFire() {
+        try {
+            const int fireW = W + 2 * firePadding;
+            const int fireH = H + 2 * firePadding;
+            const float noiseWidth =
+                AnimConstants::FireNoiseWidthPx * taskbarDpiScale;
+            const float noiseHeight =
+                AnimConstants::FireNoiseHeightPx * taskbarDpiScale;
+            fireScrollPx = static_cast<float>(totalMs / 1000.0) *
+                           AnimConstants::FireMovementSpeed * noiseHeight;
+
+            fireNoiseStepPx =
+                std::max(1, static_cast<int>(4.0f * taskbarDpiScale));
+            fireNoiseColumns = fireW / fireNoiseStepPx + 2;
+            fireNoiseRows =
+                (fireH + static_cast<int>(fireScrollPx)) / fireNoiseStepPx + 3;
+            fireNoise.assign(static_cast<size_t>(fireNoiseColumns) *
+                                 static_cast<size_t>(fireNoiseRows),
+                             0.0f);
+            for (int row = 0; row < fireNoiseRows; ++row) {
+                float* const values =
+                    fireNoise.data() +
+                    static_cast<size_t>(row) * fireNoiseColumns;
+                float x = 0.0f;
+                float y = static_cast<float>(row * fireNoiseStepPx) * 4.0f /
+                          noiseHeight;
+                float stepX =
+                    static_cast<float>(fireNoiseStepPx) * 4.0f / noiseWidth;
+                float stepY = 0.0f;
+                float amplitude = 0.5f;
+                for (int octave = 0; octave < 4; ++octave) {
+                    AddFireNoiseOctave(values, fireNoiseColumns, x, y, stepX,
+                                       stepY, amplitude);
+                    // Rotate and scale the position for the next one
+                    const float nextX = 1.6f * x - 1.2f * y;
+                    y = 1.2f * x + 1.6f * y;
+                    x = nextX;
+                    const float nextStepX = 1.6f * stepX - 1.2f * stepY;
+                    stepY = 1.2f * stepX + 1.6f * stepY;
+                    stepX = nextStepX;
+                    amplitude *= 0.5f;
+                }
+            }
+
+            fireNoiseRow.resize(static_cast<size_t>(fireNoiseColumns));
+            fireRow.resize(static_cast<size_t>(fireW));
+            fireEdgeMask.resize(static_cast<size_t>(fireW));
+            for (int x = 0; x < fireW; ++x) {
+                fireEdgeMask[static_cast<size_t>(x)] = FireEdgeMask(
+                    static_cast<float>(x) + 0.5f, static_cast<float>(fireW));
+            }
+
+            // Position, red, green, blue and alpha of the default colors
+            static constexpr float stops[][5] = {
+                {0.0f, 76.0f, 51.0f, 25.0f, 0.0f},
+                {0.2f, 180.0f, 55.0f, 30.0f, 0.7f},
+                {0.35f, 255.0f, 76.0f, 38.0f, 0.9f},
+                {0.5f, 255.0f, 166.0f, 25.0f, 1.0f},
+                {0.8f, 255.0f, 255.0f, 255.0f, 1.0f},
+            };
+            fireColors.resize(kFireColors);
+            for (int i = 0; i < kFireColors; ++i) {
+                const float v = static_cast<float>(i) / (kFireColors - 1);
+                size_t stop = 0;
+                while (stop + 2 < ARRAYSIZE(stops) && v > stops[stop + 1][0])
+                    ++stop;
+                const float* const from = stops[stop];
+                const float* const to = stops[stop + 1];
+                const float blend =
+                    Clamp((v - from[0]) / (to[0] - from[0]), 0.0f, 1.0f);
+                auto mix = [&](int channel) {
+                    return from[channel] +
+                           (to[channel] - from[channel]) * blend;
+                };
+                const float alpha = mix(4);
+                auto channel = [](float level) {
+                    return static_cast<uint32_t>(level + 0.5f);
+                };
+                fireColors[static_cast<size_t>(i)] =
+                    channel(255.0f * alpha) << 24 |
+                    channel(mix(1) * alpha) << 16 |
+                    channel(mix(2) * alpha) << 8 | channel(mix(3) * alpha);
+            }
+        } catch (const std::exception&) {
+            Wh_Log(L"Fire precalc failed");
+            fireColors.clear();
+            fireNoise.clear();
+            return false;
+        }
+        return true;
+    }
+    // END FIRE PREPARATION
     bool PrecalcPixelMelt() {
         auto hash01 = [](int ix) -> float {
             uint32_t h = (uint32_t)ix * 747796405u + 2891336453u;
@@ -17040,6 +17383,7 @@ public:
             return true;
         }
         if (closeEffect == CloseEffect::Melt) return PrecalcPixelMelt();
+        if (closeEffect == CloseEffect::Fire) return PrecalcFire();
         if (closeEffect == CloseEffect::BrokenGlass)
             return PrecalcBrokenGlass();
         if (closeEffect == CloseEffect::Trex) return PrecalcTrex();
@@ -17585,6 +17929,8 @@ public:
                         RenderTrex(progress, fade);
                     else if (closeEffect == CloseEffect::PaintBrush)
                         RenderPaintBrush(progress, fade);
+                    else if (closeEffect == CloseEffect::Fire)
+                        RenderFire(progress, fade);
                     else RenderThanos(progress, fade);
                 } else if (minRestoreEffect == MinRestoreEffect::Ink) {
                     RenderInkSplash(progress, fade);
